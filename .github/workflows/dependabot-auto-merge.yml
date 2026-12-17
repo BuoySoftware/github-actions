@@ -1,0 +1,81 @@
+name: Dependabot auto-merge
+
+on:
+  workflow_call:
+    inputs:
+      update-types:
+        description: >-
+          Comma-separated Dependabot update types to enable auto-merge for.
+          Anything else, including a PR whose update type Dependabot does not
+          report, is left for a human to merge.
+        type: string
+        default: version-update:semver-patch,version-update:semver-minor
+      merge-method:
+        description: "squash, rebase or merge"
+        type: string
+        default: squash
+    secrets:
+      token:
+        description: >-
+          Optional token to enable auto-merge with, in place of GITHUB_TOKEN.
+          A merge made under GITHUB_TOKEN does not trigger the caller's push
+          workflows. Dependabot runs read Dependabot secrets, not Actions
+          secrets.
+        required: false
+
+permissions: {}
+
+jobs:
+  enable-auto-merge:
+    name: Enable auto-merge
+    # Both checks: the actor confirms Dependabot made this push, so a human
+    # commit on a Dependabot branch is not armed for merge.
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Read the update's metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.token || github.token }}
+
+      - name: Enable auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          ALLOWED_TYPES: ${{ inputs.update-types }}
+          MERGE_METHOD: ${{ inputs.merge-method }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -f
+
+          case "$MERGE_METHOD" in
+            squash | rebase | merge) ;;
+            *)
+              echo "::error::merge-method must be squash, rebase or merge, not '$MERGE_METHOD'"
+              exit 1
+              ;;
+          esac
+
+          if [ -z "$UPDATE_TYPE" ]; then
+            echo "::notice::Dependabot reported no update type, so auto-merge is left off"
+            exit 0
+          fi
+
+          for allowed in ${ALLOWED_TYPES//,/ }; do
+            if [ "$allowed" = "$UPDATE_TYPE" ]; then
+              gh pr merge --auto "--$MERGE_METHOD" "$PR_URL"
+              exit 0
+            fi
+          done
+
+          echo "::notice::$UPDATE_TYPE is not in update-types, so auto-merge is left off"
