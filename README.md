@@ -41,6 +41,11 @@ The calling repository needs **Allow auto-merge** turned on under Settings →
 General. Without it the job fails with an error saying auto-merge is not
 allowed.
 
+It also needs branch protection on the default branch with a required review.
+When GitHub already reports a PR as mergeable, `gh pr merge --auto` merges it
+at once, even with a non-required check failing. With no required review, a
+patch or minor update would then merge unseen.
+
 ```yaml
 name: Dependabot auto-merge
 
