@@ -71,12 +71,89 @@ Inputs:
 - `update-types`: comma-separated, default
   `version-update:semver-patch,version-update:semver-minor`. Add
   `version-update:semver-major` to arm majors too.
+- `major-ecosystems`: comma-separated package ecosystems whose major updates
+  are armed too, named as Dependabot names them in its branch
+  (`github_actions`, `uv`, `npm_and_yarn`). Empty by default. Use it to arm
+  major action updates while majors of application packages stay with a person.
+- `hold-dependencies`: comma-separated dependency names or globs
+  (`actions/github-script`, `docker/*`) that are never armed, whatever the
+  update type. Use it for a dependency the required checks do not exercise,
+  such as an action that only runs in a release job. The PR gets one comment
+  naming the match.
 - `merge-method`: `squash` (default), `rebase` or `merge`. Use one the
   repository allows.
 
 A merge armed with `GITHUB_TOKEN` does not trigger the caller's `push`
 workflows. If the default branch needs those to run, pass a GitHub App or bot
 token as the `token` secret, stored as a Dependabot secret.
+
+### Dependabot full CI
+
+A workflow run that Dependabot triggers gets no Actions secrets, so a
+repository whose checks need them usually skips those jobs on a Dependabot PR.
+`dependabot-full-ci.yml` runs them after a person has approved the update: for
+each open, approved Dependabot PR whose head commit has no dispatched run yet,
+it dispatches the named workflow on the PR's branch. A dispatched run is
+started by `GITHUB_TOKEN`, not by Dependabot, so it gets the repository's
+secrets. Approval comes first because that run hands those secrets to the
+updated code.
+
+```yaml
+name: Dependabot full CI
+
+on:
+  pull_request_review:
+    types:
+      - submitted
+  schedule:
+    - cron: "*/30 * * * 1-4"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: dependabot-full-ci
+  cancel-in-progress: false
+
+jobs:
+  full-ci:
+    if: >-
+      github.event_name != 'pull_request_review' ||
+      (github.event.review.state == 'approved' &&
+      github.event.pull_request.user.login == 'dependabot[bot]')
+    uses: BuoySoftware/github-actions/.github/workflows/dependabot-full-ci.yml@<sha> # vX.Y.Z
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    with:
+      workflow: ci.yml
+```
+
+The dispatched workflow needs a `workflow_dispatch` trigger. For the run to
+gate the merge, the caller also has to make sure its required check is not
+reported by the Dependabot-triggered `pull_request` run, for example by giving
+the job that reports it another `name` when
+`github.actor == 'dependabot[bot]'`. The check then stays "expected" on the PR
+until the dispatched run reports it on the same commit.
+
+A run does nothing for a commit that already has a dispatched run, whatever
+its result, so a failed run is re-run by a person.
+
+Inputs:
+
+- `workflow`: file name of the workflow to dispatch. Required.
+- `update-behind`: set `true` when branch protection requires branches to be
+  up to date. Each run then updates at most one approved PR that has
+  auto-merge enabled and is behind its base, and only when no other such PR is
+  up to date and still able to merge. Approved updates then merge one at a
+  time, one per scheduled run. When the token cannot update the branch (it may
+  not push a merge that carries workflow file changes), the run asks
+  Dependabot to rebase instead.
+
+A merge armed with `GITHUB_TOKEN` triggers no workflow, so nothing but the
+schedule starts the next update. Keep the schedule even when the review
+trigger is enough to start the first run.
 
 ## How to create a new action
 

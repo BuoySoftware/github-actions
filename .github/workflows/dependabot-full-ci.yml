@@ -1,0 +1,132 @@
+name: Dependabot full CI
+
+on:
+  workflow_call:
+    inputs:
+      workflow:
+        description: >-
+          File name of the caller's workflow to dispatch on the Dependabot
+          branch. It needs a workflow_dispatch trigger and has to report the
+          caller's required check.
+        type: string
+        required: true
+      update-behind:
+        description: >-
+          Set true when branch protection requires branches to be up to date.
+          Each run then updates at most one approved, auto-merge-armed PR that
+          is behind its base, and only when no other one is up to date and
+          still able to merge, so approved updates merge one at a time.
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Dispatch full CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Dispatch the workflow on approved Dependabot branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW: ${{ inputs.workflow }}
+          UPDATE_BEHIND: ${{ inputs.update-behind }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -f
+
+          # Approved only: the dispatched run gets the repository's Actions
+          # secrets, so a person has to have read the update first.
+          prs="$(gh pr list --author 'app/dependabot' --state open --limit 100 \
+            --json number,headRefName,headRefOid,baseRefName,reviewDecision,isDraft,autoMergeRequest \
+            --jq 'map(select(.reviewDecision == "APPROVED" and (.isDraft | not))) | sort_by(.number)
+              | .[] | [.number, .headRefName, .headRefOid, .baseRefName, (.autoMergeRequest != null)] | @tsv')"
+          if [ -z "$prs" ]; then
+            echo "No approved Dependabot PR is open"
+            exit 0
+          fi
+
+          # Prints the newest dispatched run of the workflow on a commit as
+          # "<status> <conclusion>", or nothing when there is none.
+          dispatched_run() {
+            gh run list --workflow "$WORKFLOW" --event workflow_dispatch --commit "$1" --limit 1 \
+              --json status,conclusion --jq '.[] | "\(.status) \(.conclusion)"'
+          }
+
+          behind_by() {
+            gh api "repos/$GH_REPO/compare/$1...$2" --jq '.behind_by'
+          }
+
+          # An armed PR that is up to date and has not failed its full run is
+          # about to merge. Updating another one now would only be undone by
+          # that merge.
+          in_flight=""
+          if [ "$UPDATE_BEHIND" = "true" ]; then
+            while IFS=$'\t' read -r number branch sha base armed; do
+              [ "$armed" = "true" ] || continue
+              [ "$(behind_by "$base" "$sha")" = "0" ] || continue
+              run="$(dispatched_run "$sha")"
+              if [ -z "$run" ] || [ "${run%% *}" != "completed" ] || [ "$run" = "completed success" ]; then
+                in_flight="$number"
+                break
+              fi
+            done <<< "$prs"
+          fi
+
+          failed=0
+          while IFS=$'\t' read -r number branch sha base armed; do
+            if [ "$UPDATE_BEHIND" = "true" ] && [ "$armed" = "true" ] \
+              && [ "$(behind_by "$base" "$sha")" != "0" ]; then
+              if [ -n "$in_flight" ]; then
+                echo "#$number is behind $base and waits for #$in_flight to merge"
+                continue
+              fi
+              echo "#$number is behind $base: updating its branch"
+              if ! gh api -X PUT "repos/$GH_REPO/pulls/$number/update-branch" \
+                -f expected_head_sha="$sha" --silent; then
+                # The token cannot push a merge that carries workflow file
+                # changes from the base. Dependabot can.
+                in_flight="$number"
+                # shellcheck disable=SC2016
+                asked="$(gh pr view "$number" --json comments,commits --jq '
+                  (.commits | last | .committedDate) as $pushed
+                  | [.comments[] | select(.body == "@dependabot rebase" and .createdAt > $pushed)] | length')"
+                if [ "$asked" != "0" ]; then
+                  echo "#$number: Dependabot was already asked to rebase this commit"
+                  continue
+                fi
+                echo "::warning::update-branch failed for #$number, asking Dependabot to rebase it"
+                gh pr comment "$number" --body "@dependabot rebase" || failed=1
+                continue
+              fi
+              in_flight="$number"
+              new_sha="$sha"
+              for _ in 1 2 3 4 5 6; do
+                sleep 5
+                new_sha="$(gh pr view "$number" --json headRefOid --jq '.headRefOid')"
+                [ "$new_sha" != "$sha" ] && break
+              done
+              if [ "$new_sha" = "$sha" ]; then
+                echo "::warning::#$number has not moved off $sha yet; the next run dispatches it"
+                continue
+              fi
+              sha="$new_sha"
+            fi
+
+            run="$(dispatched_run "$sha")"
+            if [ -n "$run" ]; then
+              echo "#$number at $sha already has a dispatched run: $run"
+              continue
+            fi
+            echo "#$number at $sha: dispatching $WORKFLOW on $branch"
+            gh workflow run "$WORKFLOW" --ref "$branch" || failed=1
+          done <<< "$prs"
+          exit "$failed"
