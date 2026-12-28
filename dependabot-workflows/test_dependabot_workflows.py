@@ -18,6 +18,10 @@ from pathlib import Path
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
 TWO_ARMED = "7\tdependabot/x\taaa\tmain\ttrue\n8\tdependabot/y\tbbb\tmain\ttrue"
+APPROVED_AT_HEAD = {
+    "api repos/o/r/pulls/7/reviews": "aaa",
+    "api repos/o/r/pulls/8/reviews": "bbb",
+}
 RUN_LIST = "run list --workflow ci.yml --event workflow_dispatch --commit"
 
 FAKE_GH = """#!/usr/bin/env python3
@@ -193,6 +197,10 @@ class FullCiTest(unittest.TestCase):
     def run_pass(
         self, answers: dict, update_behind: str = "false"
     ) -> tuple[str, list[str]]:
+        answers = {
+            **answers,
+            **{k: v for k, v in APPROVED_AT_HEAD.items() if k not in answers},
+        }
         code, output, calls = run_with_fake_gh(
             self.script, {**self.env, "UPDATE_BEHIND": update_behind}, answers
         )
@@ -276,6 +284,41 @@ class FullCiTest(unittest.TestCase):
         _, calls = self.run_pass(answers, update_behind="true")
         self.assertFalse([c for c in calls if "update-branch" in c])
         self.assertEqual(calls[-1], "workflow run ci.yml --ref dependabot/x")
+
+    def test_approval_at_an_earlier_commit_is_not_dispatched(self) -> None:
+        answers = {
+            "pr list": "7\tdependabot/x\taaa\tmain\ttrue",
+            "api repos/o/r/pulls/7/reviews": "old",
+            "api repos/o/r/commits/aaa": "p1",
+            "run list": "",
+        }
+        output, calls = self.run_pass(answers, update_behind="true")
+        self.assertFalse([c for c in calls if c.startswith("workflow run")])
+        self.assertFalse([c for c in calls if "update-branch" in c])
+        self.assertIn("needs a new approval", output)
+
+    def test_merge_of_the_base_into_the_approved_commit_is_dispatched(self) -> None:
+        answers = {
+            "pr list": "7\tdependabot/x\tmmm\tmain\ttrue",
+            "api repos/o/r/pulls/7/reviews": "aaa",
+            "api repos/o/r/commits/mmm": "aaa\nbase1",
+            "api repos/o/r/compare/main...base1": "0",
+            "run list": "",
+        }
+        _, calls = self.run_pass(answers)
+        self.assertEqual(calls[-1], "workflow run ci.yml --ref dependabot/x")
+
+    def test_merge_that_brings_in_other_commits_is_not_dispatched(self) -> None:
+        for parents, ahead in (("aaa\nevil", "1"), ("evil\naaa", "0")):
+            answers = {
+                "pr list": "7\tdependabot/x\tmmm\tmain\ttrue",
+                "api repos/o/r/pulls/7/reviews": "aaa",
+                "api repos/o/r/commits/mmm": parents,
+                "api repos/o/r/compare/main...": ahead,
+                "run list": "",
+            }
+            _, calls = self.run_pass(answers)
+            self.assertFalse([c for c in calls if c.startswith("workflow run")])
 
     def test_failed_update_asks_dependabot_to_rebase_once(self) -> None:
         answers = {

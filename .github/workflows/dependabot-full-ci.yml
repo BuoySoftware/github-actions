@@ -44,8 +44,9 @@ jobs:
           set -euo pipefail
           set -f
 
-          # Approved only: the dispatched run gets the repository's Actions
-          # secrets, so a person has to have read the update first.
+          # Approved only, and only at the commit approved (approved_at):
+          # the dispatched run gets the repository's Actions secrets, so a
+          # person has to have read the update first.
           prs="$(gh pr list --author 'app/dependabot' --state open --limit 100 \
             --json number,headRefName,headRefOid,baseRefName,reviewDecision,isDraft,autoMergeRequest \
             --jq 'map(select(.reviewDecision == "APPROVED" and (.isDraft | not))) | sort_by(.number)
@@ -66,6 +67,29 @@ jobs:
             gh api "repos/$GH_REPO/compare/$1...$2" --jq '.behind_by'
           }
 
+          # True when a person approved exactly this commit, or this commit
+          # is a merge of the base into a commit they approved (what
+          # update-branch makes), which adds nothing they have not seen.
+          # An approval does not carry over to anything Dependabot pushed
+          # after it: that code would get the secrets unread.
+          approved_at() {
+            local approved parents first second
+            approved="$(gh api "repos/$GH_REPO/pulls/$1/reviews" --paginate \
+              --jq '.[] | select(.state == "APPROVED") | .commit_id')"
+            case $'\n'"$approved"$'\n' in
+              *$'\n'"$2"$'\n'*) return 0 ;;
+            esac
+            parents="$(gh api "repos/$GH_REPO/commits/$2" --jq '.parents[].sha')"
+            [ "$(grep -c . <<< "$parents")" = "2" ] || return 1
+            first="${parents%%$'\n'*}"
+            second="${parents##*$'\n'}"
+            case $'\n'"$approved"$'\n' in
+              *$'\n'"$first"$'\n'*) ;;
+              *) return 1 ;;
+            esac
+            [ "$(gh api "repos/$GH_REPO/compare/$3...$second" --jq '.ahead_by')" = "0" ]
+          }
+
           # An armed PR that is up to date and has not failed its full run is
           # about to merge. Updating another one now would only be undone by
           # that merge.
@@ -74,6 +98,7 @@ jobs:
             while IFS=$'\t' read -r number branch sha base armed; do
               [ "$armed" = "true" ] || continue
               [ "$(behind_by "$base" "$sha")" = "0" ] || continue
+              approved_at "$number" "$sha" "$base" || continue
               run="$(dispatched_run "$sha")"
               if [ -z "$run" ] || [ "${run%% *}" != "completed" ] || [ "$run" = "completed success" ]; then
                 in_flight="$number"
@@ -84,6 +109,10 @@ jobs:
 
           failed=0
           while IFS=$'\t' read -r number branch sha base armed; do
+            if ! approved_at "$number" "$sha" "$base"; then
+              echo "::notice::#$number was approved at an earlier commit than $sha; it needs a new approval"
+              continue
+            fi
             if [ "$UPDATE_BEHIND" = "true" ] && [ "$armed" = "true" ] \
               && [ "$(behind_by "$base" "$sha")" != "0" ]; then
               if [ -n "$in_flight" ]; then
@@ -95,17 +124,19 @@ jobs:
                 -f expected_head_sha="$sha" --silent; then
                 # The token cannot push a merge that carries workflow file
                 # changes from the base. Dependabot can.
-                in_flight="$number"
                 # shellcheck disable=SC2016
                 asked="$(gh pr view "$number" --json comments,commits --jq '
                   (.commits | last | .committedDate) as $pushed
                   | [.comments[] | select(.body == "@dependabot rebase" and .createdAt > $pushed)] | length')"
                 if [ "$asked" != "0" ]; then
-                  echo "#$number: Dependabot was already asked to rebase this commit"
+                  # Not in flight: a rebase that never comes must not hold
+                  # back every other update.
+                  echo "::warning::#$number is behind $base and Dependabot has not rebased it since it was asked"
                   continue
                 fi
                 echo "::warning::update-branch failed for #$number, asking Dependabot to rebase it"
                 gh pr comment "$number" --body "@dependabot rebase" || failed=1
+                in_flight="$number"
                 continue
               fi
               in_flight="$number"

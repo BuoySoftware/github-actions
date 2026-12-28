@@ -142,6 +142,12 @@ gate the merge, the caller has to do two more things:
   `workflow_dispatch` run do not satisfy a required check, even on the PR's
   head commit; a commit status does.
 
+An approval counts only for the commit it was given on, or for a merge of the
+base branch into that commit, which is what an update of the branch makes.
+When Dependabot rebases or changes the update after the approval, the PR is
+skipped with a notice until a person approves the new commit, so unread code
+never gets the secrets.
+
 A run does nothing for a commit that already has a dispatched run, whatever
 its result, so a failed run is re-run by a person.
 
@@ -154,7 +160,8 @@ Inputs:
   up to date and still able to merge. Approved updates then merge one at a
   time, one per scheduled run. When the token cannot update the branch (it may
   not push a merge that carries workflow file changes), the run asks
-  Dependabot to rebase instead.
+  Dependabot to rebase instead. A rebased PR needs a new approval, and a PR
+  Dependabot does not rebase stops holding the others back after one run.
 
 A merge armed with `GITHUB_TOKEN` triggers no workflow, so nothing but the
 schedule starts the next update. Keep the schedule even when the review
