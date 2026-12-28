@@ -17,15 +17,14 @@ from pathlib import Path
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
-TWO_ARMED = "7\tdependabot/x\taaa\tmain\ttrue\n8\tdependabot/y\tbbb\tmain\ttrue"
-APPROVED_AT_HEAD = {
-    "api repos/o/r/pulls/7/reviews": "aaa",
-    "api repos/o/r/pulls/8/reviews": "bbb",
-}
-RUN_LIST = "run list --workflow ci.yml --event workflow_dispatch --commit"
+TWO_ARMED = [(7, "dependabot/x", "aaa"), (8, "dependabot/y", "bbb")]
+DEPENDABOT = {"login": "dependabot[bot]"}
+WEB_FLOW = {"login": "web-flow"}
 
+# Answers are the JSON GitHub would give, so each --jq filter in a script is
+# run by jq as gh would run it.
 FAKE_GH = """#!/usr/bin/env python3
-import json, os, sys
+import json, os, subprocess, sys
 args = sys.argv[1:]
 line = " ".join(args).replace("\\n", " ")
 with open(os.environ["FAKE_GH_LOG"], "a") as log:
@@ -34,19 +33,68 @@ with open(os.environ["FAKE_GH_TABLE"]) as table:
     answers = json.load(table)
 for prefix, answer in answers.items():
     if line.startswith(prefix):
-        if isinstance(answer, list):
-            # A list answers successive calls in order, repeating the last.
-            count_path = os.environ["FAKE_GH_LOG"] + "." + str(abs(hash(prefix)))
-            seen = int(open(count_path).read()) if os.path.exists(count_path) else 0
-            open(count_path, "w").write(str(seen + 1))
-            answer = answer[min(seen, len(answer) - 1)]
         if answer == "FAIL":
             sys.exit(1)
-        if answer:
-            print(answer)
+        if "--jq" in args:
+            program = args[args.index("--jq") + 1]
+            sys.exit(subprocess.run(
+                ["jq", "-r", "-c", program], input=json.dumps(answer), text=True
+            ).returncode)
         sys.exit(0)
+if "--jq" in args:
+    sys.stderr.write("no answer for: " + line + "\\n")
+    sys.exit(1)
 sys.exit(0)
 """
+
+
+def pr_list(*prs: tuple[int, str, str], armed: bool = True) -> list[dict]:
+    return [
+        {
+            "number": number,
+            "headRefName": branch,
+            "headRefOid": sha,
+            "baseRefName": "main",
+            "reviewDecision": "APPROVED",
+            "isDraft": False,
+            "autoMergeRequest": {"mergeMethod": "SQUASH"} if armed else None,
+        }
+        for number, branch, sha in prs
+    ]
+
+
+def review(sha: str, state: str = "APPROVED") -> list[dict]:
+    return [{"state": state, "commit_id": sha}]
+
+
+def commit(
+    sha: str,
+    author: dict = DEPENDABOT,
+    committer: dict = WEB_FLOW,
+    verified: bool = True,
+    parents: tuple[str, ...] = ("p0",),
+) -> dict:
+    return {
+        "sha": sha,
+        "author": author,
+        "committer": committer,
+        "commit": {"verification": {"verified": verified}},
+        "parents": [{"sha": parent} for parent in parents],
+    }
+
+
+def comparison(*commits: dict, behind: int = 0, ahead: int | None = None) -> dict:
+    commits = commits or (commit("c"),)
+    return {
+        "behind_by": behind,
+        "ahead_by": len(commits) if ahead is None else ahead,
+        "total_commits": len(commits),
+        "commits": list(commits),
+    }
+
+
+def run(status: str, conclusion: str = "", title: str = "CI") -> dict:
+    return {"status": status, "conclusion": conclusion, "displayTitle": title}
 
 
 def run_script(workflow: str, step: str) -> str:
@@ -76,13 +124,15 @@ def run_with_fake_gh(
         table.write_text(json.dumps(answers), encoding="utf-8")
         log = Path(tmp) / "calls.log"
         log.touch()
+        output = Path(tmp) / "output"
+        output.touch()
         result = subprocess.run(
             ["bash", "-c", script],
             env={
                 "PATH": f"{tmp}:{os.environ['PATH']}",
-                "PYTHONHASHSEED": "0",
                 "FAKE_GH_TABLE": str(table),
                 "FAKE_GH_LOG": str(log),
+                "GITHUB_OUTPUT": str(output),
                 **env,
             },
             capture_output=True,
@@ -90,7 +140,8 @@ def run_with_fake_gh(
             check=False,
         )
         calls = log.read_text(encoding="utf-8").splitlines()
-        return result.returncode, result.stdout + result.stderr, calls
+        text = result.stdout + result.stderr + output.read_text(encoding="utf-8")
+        return result.returncode, text, calls
 
 
 class AutoMergeTest(unittest.TestCase):
@@ -108,8 +159,12 @@ class AutoMergeTest(unittest.TestCase):
             "MERGE_METHOD": "squash",
             **overrides,
         }
-        code, output, calls = run_with_fake_gh(self.script, env, {})
+        answers = {"pr view": {"comments": []}}
+        code, output, calls = run_with_fake_gh(self.script, env, answers)
         self.assertEqual(code, 0, output)
+        # The next step disarms unless this output says the merge is armed.
+        armed = any(c.startswith("pr merge --auto") for c in calls)
+        self.assertEqual("armed=true" in output, armed, output)
         return calls
 
     def assert_armed(self, calls: list[str]) -> None:
@@ -174,7 +229,8 @@ class AutoMergeTest(unittest.TestCase):
             "HOLD_DEPENDENCIES": "actions/github-script",
             "MERGE_METHOD": "squash",
         }
-        answers = {"pr view": "<!-- dependabot-auto-merge: held -->\nAuto-merge is off"}
+        held = "<!-- dependabot-auto-merge: held -->\nAuto-merge is off"
+        answers = {"pr view": {"comments": [{"body": held}]}}
         code, output, calls = run_with_fake_gh(self.script, env, answers)
         self.assertEqual(code, 0, output)
         self.assertEqual(len(calls), 1, calls)
@@ -187,152 +243,258 @@ class AutoMergeTest(unittest.TestCase):
         self.assert_armed(calls)
 
 
+class DisarmTest(unittest.TestCase):
+    script = run_script("dependabot-auto-merge.yml", "Leave auto-merge off")
+
+    def calls_for(self, request: dict | None) -> list[str]:
+        answers = {"pr view": {"autoMergeRequest": request}}
+        code, output, calls = run_with_fake_gh(self.script, {"PR_URL": "u"}, answers)
+        self.assertEqual(code, 0, output)
+        return calls
+
+    def test_an_armed_pr_is_disarmed(self) -> None:
+        calls = self.calls_for({"mergeMethod": "SQUASH"})
+        self.assertEqual(calls[-1], "pr merge --disable-auto u")
+
+    def test_an_unarmed_pr_is_left_alone(self) -> None:
+        self.assertEqual(len(self.calls_for(None)), 1)
+
+    def test_it_runs_on_every_path_that_did_not_arm(self) -> None:
+        text = (WORKFLOWS / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "if: ${{ !cancelled() && steps.arm.outputs.armed != 'true' }}", text
+        )
+
+
 class FullCiTest(unittest.TestCase):
     script = run_script(
         "dependabot-full-ci.yml",
         "Dispatch the workflow on approved Dependabot branches",
     )
     env: typing.ClassVar = {"GH_REPO": "o/r", "WORKFLOW": "ci.yml"}
+    dispatch_x = "workflow run ci.yml --ref dependabot/x -f expected_sha=aaa"
+
+    def answers(self, extra: dict | None = None) -> dict:
+        """PR 7 at aaa, approved, armed, up to date and with no run yet."""
+        extra = extra or {}
+        defaults = {
+            "pr list": pr_list((7, "dependabot/x", "aaa")),
+            "api repos/o/r/pulls/7/reviews": review("aaa"),
+            "api repos/o/r/pulls/8/reviews": review("bbb"),
+            "api repos/o/r/compare/main...": comparison(),
+            "run list": [],
+        }
+        # The first matching prefix answers, so the specific ones go first.
+        return {**extra, **{k: v for k, v in defaults.items() if k not in extra}}
 
     def run_pass(
-        self, answers: dict, update_behind: str = "false"
+        self, answers: dict, update_behind: str = "false", code: int = 0
     ) -> tuple[str, list[str]]:
-        answers = {
-            **answers,
-            **{k: v for k, v in APPROVED_AT_HEAD.items() if k not in answers},
-        }
-        code, output, calls = run_with_fake_gh(
+        actual, output, calls = run_with_fake_gh(
             self.script, {**self.env, "UPDATE_BEHIND": update_behind}, answers
         )
-        self.assertEqual(code, 0, output)
+        self.assertEqual(actual, code, output)
         return output, calls
 
+    def dispatches(self, calls: list[str]) -> list[str]:
+        return [c for c in calls if c.startswith("workflow run")]
+
+    def updates(self, calls: list[str]) -> list[str]:
+        return [c for c in calls if "update-branch" in c]
+
     def test_nothing_approved_does_nothing(self) -> None:
-        output, calls = self.run_pass({"pr list": ""})
+        listed = pr_list((7, "dependabot/x", "aaa"), (8, "dependabot/y", "bbb"))
+        listed[0]["reviewDecision"] = "REVIEW_REQUIRED"
+        listed[1]["isDraft"] = True
+        output, calls = self.run_pass({"pr list": listed})
         self.assertIn("No approved Dependabot PR", output)
         self.assertEqual(len(calls), 1)
 
-    def test_approved_pr_without_a_run_is_dispatched(self) -> None:
-        _, calls = self.run_pass(
-            {"pr list": "7\tdependabot/x\taaa\tmain\ttrue", "run list": ""}
-        )
-        self.assertEqual(calls[-1], "workflow run ci.yml --ref dependabot/x")
+    def test_dispatch_names_the_approved_commit(self) -> None:
+        _, calls = self.run_pass(self.answers())
+        self.assertEqual(self.dispatches(calls), [self.dispatch_x])
 
     def test_commit_with_a_dispatched_run_is_not_dispatched_again(self) -> None:
-        for run in ("in_progress ", "completed failure", "completed success"):
-            _, calls = self.run_pass(
-                {"pr list": "7\tdependabot/x\taaa\tmain\ttrue", "run list": run}
-            )
-            self.assertFalse([c for c in calls if c.startswith("workflow run")], run)
+        for existing in (
+            run("in_progress"),
+            run("completed", "failure"),
+            run("completed", "success", "CI expected-sha:aaa"),
+        ):
+            _, calls = self.run_pass(self.answers({"run list": [existing]}))
+            self.assertEqual(self.dispatches(calls), [], existing)
+
+    def test_cancelled_run_and_run_for_another_commit_do_not_count(self) -> None:
+        for existing in (
+            run("completed", "cancelled"),
+            run("completed", "failure", "CI expected-sha:old"),
+        ):
+            _, calls = self.run_pass(self.answers({"run list": [existing]}))
+            self.assertEqual(self.dispatches(calls), [self.dispatch_x], existing)
+
+    def test_an_older_real_run_counts_behind_a_cancelled_one(self) -> None:
+        runs = [run("completed", "cancelled"), run("completed", "failure")]
+        _, calls = self.run_pass(self.answers({"run list": runs}))
+        self.assertEqual(self.dispatches(calls), [])
 
     def test_behind_pr_is_left_alone_unless_update_behind(self) -> None:
-        answers = {
-            "pr list": "7\tdependabot/x\taaa\tmain\ttrue",
-            "api repos/o/r/compare": "2",
-            "run list": "",
-        }
+        answers = self.answers({"api repos/o/r/compare/main...": comparison(behind=2)})
         _, calls = self.run_pass(answers)
-        self.assertFalse([c for c in calls if "update-branch" in c])
-        self.assertEqual(calls[-1], "workflow run ci.yml --ref dependabot/x")
+        self.assertEqual(self.updates(calls), [])
+        self.assertEqual(self.dispatches(calls), [self.dispatch_x])
+
+    def two_prs(self, first: int, second: int, extra: dict | None = None) -> dict:
+        return self.answers(
+            {
+                "pr list": pr_list(*TWO_ARMED),
+                "api repos/o/r/compare/main...aaa": comparison(behind=first),
+                "api repos/o/r/compare/main...bbb": comparison(behind=second),
+                "api -X PUT repos/o/r/pulls/7/update-branch": {},
+                "pr view 7 --json headRefOid": {"headRefOid": "ccc"},
+                **(extra or {}),
+            }
+        )
 
     def test_one_behind_pr_is_updated_then_dispatched_and_the_next_waits(self) -> None:
-        answers = {
-            "pr list": TWO_ARMED,
-            "api repos/o/r/compare": "1",
-            "api -X PUT repos/o/r/pulls/7/update-branch": "",
-            "pr view 7": "ccc",
-            "run list": "",
-        }
-        output, calls = self.run_pass(answers, update_behind="true")
-        self.assertEqual(len([c for c in calls if "update-branch" in c]), 1)
+        output, calls = self.run_pass(self.two_prs(1, 1), update_behind="true")
+        self.assertEqual(len(self.updates(calls)), 1)
         self.assertEqual(
-            [c for c in calls if c.startswith("workflow run")],
-            ["workflow run ci.yml --ref dependabot/x"],
+            self.dispatches(calls),
+            ["workflow run ci.yml --ref dependabot/x -f expected_sha=ccc"],
         )
         self.assertIn("#8 is behind main and waits for #7", output)
 
     def test_up_to_date_armed_pr_holds_back_updates(self) -> None:
-        answers = {
-            "pr list": TWO_ARMED,
-            "api repos/o/r/compare/main...aaa": "1",
-            "api repos/o/r/compare/main...bbb": "0",
-            "run list": "in_progress ",
-        }
-        output, calls = self.run_pass(answers, update_behind="true")
-        self.assertFalse([c for c in calls if "update-branch" in c])
-        self.assertIn("#7 is behind main and waits for #8", output)
+        for existing, state in (
+            ([], "BLOCKED"),
+            ([run("in_progress")], "BLOCKED"),
+            ([run("completed", "success")], "CLEAN"),
+            ([run("completed", "success")], "UNKNOWN"),
+        ):
+            extra = {
+                "run list": existing,
+                "pr view 8 --json mergeStateStatus": {"mergeStateStatus": state},
+            }
+            answers = self.two_prs(1, 0, extra)
+            output, calls = self.run_pass(answers, update_behind="true")
+            self.assertEqual(self.updates(calls), [], (existing, state))
+            self.assertIn("#7 is behind main and waits for #8", output)
 
-    def test_up_to_date_pr_with_a_failed_run_does_not_hold_back_updates(self) -> None:
-        answers = {
-            "pr list": TWO_ARMED,
-            "api repos/o/r/compare/main...aaa": "1",
-            "api repos/o/r/compare/main...bbb": "0",
-            "api -X PUT repos/o/r/pulls/7/update-branch": "",
-            "pr view 7": "ccc",
-            f"{RUN_LIST} bbb": "completed failure",
-            "run list": "",
-        }
-        _, calls = self.run_pass(answers, update_behind="true")
-        self.assertEqual(len([c for c in calls if "update-branch" in c]), 1)
+    def test_pr_that_cannot_merge_does_not_hold_back_updates(self) -> None:
+        eighth = "run list --workflow ci.yml --event workflow_dispatch --commit bbb"
+        for conclusion, state in (
+            ("failure", "BLOCKED"),
+            ("success", "BLOCKED"),
+            ("success", "DIRTY"),
+        ):
+            extra = {
+                eighth: [run("completed", conclusion)],
+                "pr view 8 --json mergeStateStatus": {"mergeStateStatus": state},
+            }
+            answers = self.two_prs(1, 0, extra)
+            _, calls = self.run_pass(answers, update_behind="true")
+            self.assertEqual(len(self.updates(calls)), 1, (conclusion, state))
 
     def test_unarmed_pr_is_dispatched_but_never_updated(self) -> None:
-        answers = {
-            "pr list": "7\tdependabot/x\taaa\tmain\tfalse",
-            "api repos/o/r/compare": "3",
-            "run list": "",
-        }
+        answers = self.answers(
+            {
+                "pr list": pr_list((7, "dependabot/x", "aaa"), armed=False),
+                "api repos/o/r/compare/main...": comparison(behind=3),
+            }
+        )
         _, calls = self.run_pass(answers, update_behind="true")
-        self.assertFalse([c for c in calls if "update-branch" in c])
-        self.assertEqual(calls[-1], "workflow run ci.yml --ref dependabot/x")
+        self.assertEqual(self.updates(calls), [])
+        self.assertEqual(self.dispatches(calls), [self.dispatch_x])
 
     def test_approval_at_an_earlier_commit_is_not_dispatched(self) -> None:
-        answers = {
-            "pr list": "7\tdependabot/x\taaa\tmain\ttrue",
-            "api repos/o/r/pulls/7/reviews": "old",
-            "api repos/o/r/commits/aaa": "p1",
-            "run list": "",
-        }
-        output, calls = self.run_pass(answers, update_behind="true")
-        self.assertFalse([c for c in calls if c.startswith("workflow run")])
-        self.assertFalse([c for c in calls if "update-branch" in c])
-        self.assertIn("needs a new approval", output)
+        for reviews in (review("old"), review("aaa", "DISMISSED")):
+            answers = self.answers(
+                {
+                    "api repos/o/r/pulls/7/reviews": reviews,
+                    "api repos/o/r/commits/aaa": {"parents": [{"sha": "p1"}]},
+                }
+            )
+            output, calls = self.run_pass(answers, update_behind="true")
+            self.assertEqual(self.dispatches(calls), [])
+            self.assertEqual(self.updates(calls), [])
+            self.assertIn("needs a new approval", output)
+
+    def merged_head(self, parents: tuple[str, str], ahead: int) -> dict:
+        merge = commit("mmm", {"login": "someone"}, parents=parents)
+        return self.answers(
+            {
+                "pr list": pr_list((7, "dependabot/x", "mmm")),
+                "api repos/o/r/commits/mmm": {
+                    "parents": [{"sha": parent} for parent in parents]
+                },
+                "api repos/o/r/compare/main...mmm": comparison(commit("aaa"), merge),
+                "api repos/o/r/compare/main...base1": comparison(ahead=0),
+                "api repos/o/r/compare/main...evil": comparison(ahead=ahead),
+            }
+        )
 
     def test_merge_of_the_base_into_the_approved_commit_is_dispatched(self) -> None:
-        answers = {
-            "pr list": "7\tdependabot/x\tmmm\tmain\ttrue",
-            "api repos/o/r/pulls/7/reviews": "aaa",
-            "api repos/o/r/commits/mmm": "aaa\nbase1",
-            "api repos/o/r/compare/main...base1": "0",
-            "run list": "",
-        }
-        _, calls = self.run_pass(answers)
-        self.assertEqual(calls[-1], "workflow run ci.yml --ref dependabot/x")
+        _, calls = self.run_pass(self.merged_head(("aaa", "base1"), 1))
+        self.assertEqual(
+            self.dispatches(calls),
+            ["workflow run ci.yml --ref dependabot/x -f expected_sha=mmm"],
+        )
 
     def test_merge_that_brings_in_other_commits_is_not_dispatched(self) -> None:
-        for parents, ahead in (("aaa\nevil", "1"), ("evil\naaa", "0")):
-            answers = {
-                "pr list": "7\tdependabot/x\tmmm\tmain\ttrue",
-                "api repos/o/r/pulls/7/reviews": "aaa",
-                "api repos/o/r/commits/mmm": parents,
-                "api repos/o/r/compare/main...": ahead,
-                "run list": "",
-            }
-            _, calls = self.run_pass(answers)
-            self.assertFalse([c for c in calls if c.startswith("workflow run")])
+        for parents, ahead in ((("aaa", "evil"), 1), (("evil", "aaa"), 0)):
+            _, calls = self.run_pass(self.merged_head(parents, ahead))
+            self.assertEqual(self.dispatches(calls), [], parents)
 
-    def test_failed_update_asks_dependabot_to_rebase_once(self) -> None:
-        answers = {
-            "pr list": "7\tdependabot/x\taaa\tmain\ttrue",
-            "api repos/o/r/compare": "1",
-            "api -X PUT": "FAIL",
-            "pr view 7": "0",
-            "run list": "",
+    def test_approved_head_with_another_authors_commit_is_not_dispatched(self) -> None:
+        other = {"login": "someone"}
+        for extra in (
+            commit("h", author=other),
+            commit("h", committer=other),
+            commit("h", verified=False),
+            commit("h", author=other, parents=("aaa", "evil")),
+        ):
+            answers = self.answers(
+                {
+                    "api repos/o/r/compare/main...aaa": comparison(extra),
+                    "api repos/o/r/compare/main...evil": comparison(ahead=1),
+                }
+            )
+            output, calls = self.run_pass(answers)
+            self.assertEqual(self.dispatches(calls), [], extra)
+            self.assertIn("neither Dependabot's nor a merge of main", output)
+
+    def test_branch_with_more_commits_than_listed_is_not_dispatched(self) -> None:
+        listing = {**comparison(), "total_commits": 251}
+        answers = self.answers({"api repos/o/r/compare/main...aaa": listing})
+        _, calls = self.run_pass(answers)
+        self.assertEqual(self.dispatches(calls), [])
+
+    def test_pr_that_cannot_be_updated_asks_a_person_and_frees_the_queue(
+        self,
+    ) -> None:
+        extra = {
+            "api -X PUT repos/o/r/pulls/7/update-branch": "FAIL",
+            "api -X PUT repos/o/r/pulls/8/update-branch": {},
+            "pr view 7 --json comments": {"comments": []},
+            "pr view 8 --json headRefOid": {"headRefOid": "ddd"},
         }
-        _, calls = self.run_pass(answers, update_behind="true")
-        self.assertEqual(calls[-1], "pr comment 7 --body @dependabot rebase")
-        answers["pr view 7"] = "1"
+        answers = self.two_prs(1, 1, extra)
+        output, calls = self.run_pass(answers, update_behind="true", code=1)
+        self.assertIn("a person has to update it", output)
+        self.assertFalse([c for c in calls if "@dependabot" in c])
+        self.assertEqual(len([c for c in calls if c.startswith("pr comment 7")]), 1)
+        self.assertEqual(
+            self.dispatches(calls),
+            ["workflow run ci.yml --ref dependabot/y -f expected_sha=ddd"],
+        )
+
+        marker = "<!-- dependabot-full-ci: cannot update aaa -->\nThis branch"
+        answers["pr view 7 --json comments"] = {"comments": [{"body": marker}]}
         _, calls = self.run_pass(answers, update_behind="true")
         self.assertFalse([c for c in calls if c.startswith("pr comment")])
+
+    def test_refused_dispatch_fails_the_run(self) -> None:
+        output, _ = self.run_pass(self.answers({"workflow run": "FAIL"}), code=1)
+        self.assertIn("expected_sha input", output)
 
 
 if __name__ == "__main__":

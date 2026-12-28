@@ -62,6 +62,7 @@ jobs:
           github-token: ${{ secrets.token || github.token }}
 
       - name: Enable auto-merge
+        id: arm
         env:
           GH_TOKEN: ${{ secrets.token || github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
@@ -116,6 +117,7 @@ jobs:
           for allowed in ${ALLOWED_TYPES//,/ }; do
             if [ "$allowed" = "$UPDATE_TYPE" ]; then
               gh pr merge --auto "--$MERGE_METHOD" "$PR_URL"
+              echo "armed=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           done
@@ -124,9 +126,26 @@ jobs:
             for ecosystem in ${MAJOR_ECOSYSTEMS//,/ }; do
               if [ "$ecosystem" = "$ECOSYSTEM" ]; then
                 gh pr merge --auto "--$MERGE_METHOD" "$PR_URL"
+                echo "armed=true" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
             done
           fi
 
           echo "::notice::$UPDATE_TYPE ($ECOSYSTEM) is not armed by update-types or major-ecosystems, so auto-merge is left off"
+
+      # An earlier push may have armed the merge. Whatever path did not arm
+      # this one, a failed one included, turns it off.
+      - name: Leave auto-merge off
+        if: ${{ !cancelled() && steps.arm.outputs.armed != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          armed="$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')"
+          if [ "$armed" = "true" ]; then
+            gh pr merge --disable-auto "$PR_URL"
+            echo "::notice::Turned off the auto-merge that was already enabled"
+          fi

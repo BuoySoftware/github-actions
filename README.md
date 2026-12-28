@@ -35,7 +35,8 @@ same way as the actions.
 the merge: branch protection still decides when it happens, so the PR waits for
 its required approvals and checks. Patch and minor updates are armed by
 default; a major update, or one whose type Dependabot does not report, is left
-for a human to merge.
+for a human to merge. On every Dependabot push that it does not arm, it also
+turns off auto-merge if that was already on, however it was turned on.
 
 The calling repository needs **Allow auto-merge** turned on under Settings →
 General. Without it the job fails with an error saying auto-merge is not
@@ -130,8 +131,33 @@ jobs:
       workflow: ci.yml
 ```
 
-The dispatched workflow needs a `workflow_dispatch` trigger. For the run to
-gate the merge, the caller has to do two more things:
+A dispatch names a branch, not a commit, so the run is told which commit was
+approved. The dispatched workflow needs all of this, or GitHub refuses the
+dispatch:
+
+```yaml
+run-name: >-
+  ${{ inputs.expected_sha && format('CI expected-sha:{0}', inputs.expected_sha) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        type: string
+
+jobs:
+  build:
+    # Run nothing when the branch moved after the dispatch was requested.
+    if: ${{ !inputs.expected_sha || inputs.expected_sha == github.sha }}
+```
+
+Put that condition on every job that runs code from the branch or reads a
+secret. The job that reports the required check has to fail on a mismatch and
+post no status. The `expected-sha:` marker in the run's name lets a later pass
+tell such a run from a test of the commit the branch moved to. A branch cut
+before the workflow had the input cannot be dispatched until it is updated.
+
+For the run to gate the merge, the caller has to do two more things:
 
 - Keep the Dependabot-triggered `pull_request` run from reporting the required
   check, for example by giving the job that reports it another `name` when
@@ -144,12 +170,14 @@ gate the merge, the caller has to do two more things:
 
 An approval counts only for the commit it was given on, or for a merge of the
 base branch into that commit, which is what an update of the branch makes.
-When Dependabot rebases or changes the update after the approval, the PR is
-skipped with a notice until a person approves the new commit, so unread code
-never gets the secrets.
+GitHub moves a review to the new commit when a push leaves the PR's diff
+unchanged, so such a push keeps the approval. After a push that changes the
+diff, the PR is skipped with a notice until a person approves again, so unread
+code never gets the secrets. A branch carrying a commit that is neither
+Dependabot's nor a merge of the base is skipped too.
 
-A run does nothing for a commit that already has a dispatched run, whatever
-its result, so a failed run is re-run by a person.
+A run does nothing for a commit that already has a dispatched run, unless that
+run was cancelled, so a failed run is re-run by a person.
 
 Inputs:
 
@@ -157,11 +185,12 @@ Inputs:
 - `update-behind`: set `true` when branch protection requires branches to be
   up to date. Each run then updates at most one approved PR that has
   auto-merge enabled and is behind its base, and only when no other such PR is
-  up to date and still able to merge. Approved updates then merge one at a
-  time, one per scheduled run. When the token cannot update the branch (it may
-  not push a merge that carries workflow file changes), the run asks
-  Dependabot to rebase instead. A rebased PR needs a new approval, and a PR
-  Dependabot does not rebase stops holding the others back after one run.
+  up to date and still able to merge. A PR that passed but is blocked, by an
+  unresolved review thread for one, does not count. Approved updates then merge
+  one at a time, one per scheduled run. When the branch cannot be updated (the
+  token may not push a merge that carries workflow file changes, for one), the
+  run comments on the PR asking a person to update it, fails once, and moves
+  on to the next PR.
 
 A merge armed with `GITHUB_TOKEN` triggers no workflow, so nothing but the
 schedule starts the next update. Keep the schedule even when the review
