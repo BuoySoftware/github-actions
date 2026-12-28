@@ -484,6 +484,47 @@ class FullCiTest(unittest.TestCase):
             _, calls = self.run_pass(self.merged_head(parents, ahead))
             self.assertEqual(self.dispatches(calls), [], parents)
 
+    def test_merge_of_the_base_into_an_unapproved_commit_is_not_dispatched(
+        self,
+    ) -> None:
+        answers = self.merged_head(("aaa", "base1"), 0)
+        answers["api graphql -F number=7"] = review("old")
+        output, calls = self.run_pass(answers)
+        self.assertEqual(self.dispatches(calls), [])
+        self.assertIn("needs a new approval", output)
+
+    def test_signed_merge_of_another_branch_is_not_dispatched(self) -> None:
+        # only_dependabot passes over this merge, so approved_at has to refuse it.
+        answers = self.merged_head(("aaa", "evil"), 2)
+        merge = commit("mmm", parents=("aaa", "evil"))
+        answers["api repos/o/r/compare/main...mmm"] = comparison(commit("aaa"), merge)
+        _, calls = self.run_pass(answers)
+        self.assertEqual(self.dispatches(calls), [])
+
+    def test_foreign_commit_that_arrives_with_an_update_is_not_dispatched(
+        self,
+    ) -> None:
+        foreign = commit("x", author={"login": "someone"})
+        answers = self.answers(
+            {
+                "api repos/o/r/compare/main...aaa": comparison(behind=1),
+                "pr view 7 --json headRefOid": {"headRefOid": "ccc"},
+                "api repos/o/r/compare/main...ccc": comparison(foreign),
+                **self.base_merge("ccc", "aaa"),
+            }
+        )
+        output, calls = self.run_pass(answers, update_behind="true")
+        self.assertEqual(len(self.updates(calls)), 1)
+        self.assertEqual(self.dispatches(calls), [])
+        self.assertIn("neither Dependabot's nor a merge", output)
+
+    def test_failed_approval_query_fails_the_run(self) -> None:
+        answers = self.answers({"api graphql -F number=7": "FAIL"})
+        output, calls = self.run_pass(answers, code=1)
+        self.assertEqual(self.dispatches(calls), [])
+        self.assertIn("could not check #7", output)
+        self.assertNotIn("needs a new approval", output)
+
     def test_approved_head_with_another_authors_commit_is_not_dispatched(self) -> None:
         other = {"login": "someone"}
         for extra in (
@@ -535,7 +576,7 @@ class FullCiTest(unittest.TestCase):
 
     def test_failed_compare_is_not_dispatched(self) -> None:
         answers = self.answers({"api repos/o/r/compare/main...aaa": "FAIL"})
-        _, calls = self.run_pass(answers)
+        _, calls = self.run_pass(answers, code=1)
         self.assertEqual(self.dispatches(calls), [])
 
     def test_only_writers_reviews_are_asked_for(self) -> None:
