@@ -1,0 +1,291 @@
+name: Dependabot full CI
+
+on:
+  workflow_call:
+    inputs:
+      workflow:
+        description: >-
+          File name of the caller's workflow to dispatch on the Dependabot
+          branch. It needs a workflow_dispatch trigger with an expected_sha
+          input, a run-name carrying expected-sha:<that input>, jobs that run
+          nothing when the branch has moved off it, and it has to post the
+          caller's required check as a commit status: the check runs of a
+          dispatched run do not satisfy a required check.
+        type: string
+        required: true
+      update-behind:
+        description: >-
+          Set true when branch protection requires branches to be up to date.
+          Each run then updates one approved, auto-merge-armed PR that is
+          behind its base, and only when no other one is up to date and still
+          able to merge, so approved updates merge one at a time. It moves to
+          the next only when that one cannot be updated, confirmed or dispatched.
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Dispatch full CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Dispatch the workflow on approved Dependabot branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW: ${{ inputs.workflow }}
+          UPDATE_BEHIND: ${{ inputs.update-behind }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -f
+
+          # Approved only, and only at the commit approved (approved_at):
+          # the dispatched run gets the repository's Actions secrets, so a
+          # person has to have read the update first.
+          prs="$(gh pr list --author 'app/dependabot' --state open --limit 100 \
+            --json number,headRefName,headRefOid,baseRefName,reviewDecision,isDraft,autoMergeRequest \
+            --jq 'map(select(.reviewDecision == "APPROVED" and (.isDraft | not))) | sort_by(.number)
+              | .[] | [.number, .headRefName, .headRefOid, .baseRefName, (.autoMergeRequest != null)] | @tsv')"
+          if [ -z "$prs" ]; then
+            echo "No approved Dependabot PR is open"
+            exit 0
+          fi
+
+          # Prints "<status> <conclusion>" for the newest dispatched run of the
+          # workflow on a commit, or nothing when there is none. A cancelled
+          # run tested nothing. A run that expected another commit ran nothing
+          # either: the branch had moved when it started.
+          dispatched_run() {
+            gh run list --workflow "$WORKFLOW" --event workflow_dispatch --commit "$1" --limit 20 \
+              --json status,conclusion,displayTitle --jq 'map(select(.conclusion != "cancelled"
+                and ((.displayTitle | contains("expected-sha:") | not)
+                  or (.displayTitle | contains("expected-sha:'"$1"'")))))
+                | .[0] // empty | "\(.status) \(.conclusion)"'
+          }
+
+          behind_by() {
+            gh api "repos/$GH_REPO/compare/$1...$2" --jq '.behind_by'
+          }
+
+          # True when the commit is already on the base branch.
+          in_base() {
+            local ahead
+            ahead="$(gh api "repos/$GH_REPO/compare/$1...$2" --jq '.ahead_by')" || return 2
+            [ "$ahead" = "0" ]
+          }
+
+          # True when every commit on the branch is one Dependabot made and
+          # GitHub signed, or a merge of the base branch.
+          only_dependabot() {
+            local others sha parents second
+            others="$(gh api "repos/$GH_REPO/compare/$1...$2" --jq '
+              if .total_commits > (.commits | length) then "unlisted 0 -"
+              else .commits[]
+                | select((.author.login == "dependabot[bot]"
+                    and (.committer.login == "web-flow" or .committer.login == "dependabot[bot]")
+                    and .commit.verification.verified) | not)
+                | "\(.sha) \(.parents | length) \(.parents[1].sha // "-")"
+              end')" || return 2
+            [ -n "$others" ] || return 0
+            while read -r sha parents second; do
+              [ "$parents" = "2" ] || return 1
+              in_base "$1" "$second" || return
+            done <<< "$others"
+          }
+
+          # True when someone with write access approved exactly this commit,
+          # or this commit is a merge of the base into a commit they approved
+          # (what update-branch makes). Only the parents of such a merge are
+          # checked, so what a writer puts in one by hand is trusted.
+          # Anyone can submit a review on a public repository, so only
+          # writers' latest opinions are asked for.
+          # A review's commit_id is not fixed: GitHub moves it to a new head
+          # when the push leaves the PR's diff unchanged, and leaves it on the
+          # approved commit when the diff changes. That is observed behaviour,
+          # not documented. So an approval does not carry over to a change
+          # pushed after it: that code would get the secrets unread.
+          approved_at() {
+            local approved parents first second
+            # shellcheck disable=SC2016  # GraphQL variables, not shell
+            approved="$(gh api graphql -F number="$1" \
+              -f owner="${GH_REPO%/*}" -f repo="${GH_REPO#*/}" -f query='
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      latestOpinionatedReviews(first: 100, writersOnly: true) {
+                        nodes { state commit { oid } }
+                      }
+                    }
+                  }
+                }' --jq '.data.repository.pullRequest.latestOpinionatedReviews.nodes[]
+                  | select(.state == "APPROVED") | .commit.oid')" || return 2
+            case $'\n'"$approved"$'\n' in
+              *$'\n'"$2"$'\n'*) return 0 ;;
+            esac
+            parents="$(gh api "repos/$GH_REPO/commits/$2" --jq '.parents[].sha')" || return 2
+            [ "$(grep -c . <<< "$parents")" = "2" ] || return 1
+            first="${parents%%$'\n'*}"
+            second="${parents##*$'\n'}"
+            case $'\n'"$approved"$'\n' in
+              *$'\n'"$first"$'\n'*) ;;
+              *) return 1 ;;
+            esac
+            in_base "$3" "$second"
+          }
+
+          # True when the commit may get the secrets; says why when not. The
+          # two checks return 2 when GitHub could not be asked, which fails
+          # the run: that says nothing about the PR.
+          confirmed() {
+            local number="$1" sha="$2" base="$3" status=0
+            approved_at "$number" "$sha" "$base" || status=$?
+            if [ "$status" = "1" ]; then
+              echo "::notice::#$number was approved at an earlier commit than $sha; it needs a new approval"
+              return 1
+            fi
+            if [ "$status" = "0" ]; then
+              only_dependabot "$base" "$sha" || status=$?
+              if [ "$status" = "1" ]; then
+                echo "::warning::#$number has a commit that is neither Dependabot's nor a merge of $base, so it is not dispatched"
+                return 1
+              fi
+            fi
+            [ "$status" = "0" ] && return 0
+            echo "::error::could not check #$number at $sha against GitHub, so it is not dispatched"
+            failed=1
+            return 1
+          }
+
+          # Comments on a PR once per marker and fails only that run, so that
+          # someone hears about it without an alert from every later pass.
+          ask_once() {
+            local marker comments
+            marker="<!-- dependabot-full-ci: $2 -->"
+            comments="$(gh pr view "$1" --json comments --jq '.comments[].body')"
+            case "$comments" in
+              *"$marker"*) return 0 ;;
+            esac
+            gh pr comment "$1" --body "$marker"$'\n'"$3" ||
+              echo "::error::could not comment on #$1"
+            failed=1
+          }
+
+          # Dispatches the workflow on a commit that has no run yet, and sets
+          # pending to whether the PR can still merge on its own: a run is starting
+          # or under way, or it passed and nothing else holds the PR. The fourth
+          # argument is false when the answer is not needed. It sets a variable
+          # because a function tested by if runs with set -e off.
+          dispatch() {
+            local number="$1" branch="$2" sha="$3" wanted="$4" run state
+            pending=false
+            run="$(dispatched_run "$sha")"
+            if [ -n "$run" ]; then
+              echo "#$number at $sha already has a dispatched run: $run"
+              case "$run" in
+                "completed success")
+                  [ "$wanted" = "true" ] || return 0
+                  # Passed and still open: something else may hold it, such as
+                  # an unresolved review thread.
+                  state="$(gh pr view "$number" --json mergeStateStatus --jq '.mergeStateStatus')"
+                  case "$state" in
+                    BLOCKED | DIRTY)
+                      echo "::warning::#$number passed its full run but cannot merge ($state); a person has to look"
+                      ;;
+                    *) pending=true ;;
+                  esac
+                  ;;
+                "completed "*) ;;
+                *) pending=true ;;
+              esac
+              return 0
+            fi
+            echo "#$number at $sha: dispatching $WORKFLOW on $branch"
+            # A dispatch names a branch, so the run is told which commit was
+            # approved and does nothing on any other.
+            if gh workflow run "$WORKFLOW" --ref "$branch" -f expected_sha="$sha"; then
+              pending=true
+            else
+              echo "::warning::could not dispatch $WORKFLOW for #$number; a branch without the expected_sha input has to be updated first"
+              ask_once "$number" "cannot dispatch $sha" \
+                "\`$WORKFLOW\` could not be dispatched on this branch at $sha. A branch without the \`expected_sha\` input has to be updated first."
+            fi
+          }
+
+          # Every PR that needs no update is dispatched first, so that a refused
+          # dispatch is known before choosing what to update. in_flight is an
+          # armed, up to date PR that is about to merge: updating another one now
+          # would only be undone by that merge. A PR that is skipped or refused
+          # is not in flight, and is tried again on the next run.
+          failed=0
+          in_flight=""
+          behind=""
+          while IFS=$'\t' read -r number branch sha base armed; do
+            confirmed "$number" "$sha" "$base" || continue
+            queued=false
+            if [ "$UPDATE_BEHIND" = "true" ] && [ "$armed" = "true" ]; then
+              # Assigned first: inside [ ] a failed call would read as behind.
+              if ! count="$(behind_by "$base" "$sha")"; then
+                echo "::warning::could not compare #$number with $base; the next run looks again"
+                continue
+              fi
+              if [ "$count" != "0" ]; then
+                behind+="$number"$'\t'"$branch"$'\t'"$sha"$'\t'"$base"$'\n'
+                continue
+              fi
+              [ -n "$in_flight" ] || queued=true
+            fi
+            dispatch "$number" "$branch" "$sha" "$queued"
+            if [ "$queued" = "true" ] && [ "$pending" = "true" ]; then
+              in_flight="$number"
+            fi
+          done <<< "$prs"
+
+          while IFS=$'\t' read -r number branch sha base; do
+            [ -n "$number" ] || continue
+            if [ -n "$in_flight" ]; then
+              echo "#$number is behind $base and waits for #$in_flight to merge"
+              continue
+            fi
+            echo "#$number is behind $base: updating its branch"
+            if ! gh api -X PUT "repos/$GH_REPO/pulls/$number/update-branch" \
+              -f expected_head_sha="$sha" --silent; then
+              # For one, the token cannot push a merge that carries
+              # workflow file changes from the base. Not in flight: this
+              # PR must not hold back every other update.
+              echo "::warning::#$number is behind $base and its branch could not be updated; a person has to update it"
+              ask_once "$number" "cannot update $sha" \
+                "This branch is behind \`$base\` and could not be updated automatically. Someone with write access needs to update it. Other Dependabot updates do not wait for this one."
+              continue
+            fi
+            new_sha="$sha"
+            for _ in 1 2 3 4 5 6; do
+              sleep 5
+              new_sha="$(gh pr view "$number" --json headRefOid --jq '.headRefOid')"
+              [ "$new_sha" != "$sha" ] && break
+            done
+            if [ "$new_sha" = "$sha" ]; then
+              echo "::warning::#$number has not moved off $sha yet; the next run dispatches it"
+              in_flight="$number"
+              continue
+            fi
+            sha="$new_sha"
+            # The new head need not be the update's merge: a push during
+            # the wait lands here too. Check it like any other head.
+            if ! confirmed "$number" "$sha" "$base"; then
+              echo "::warning::#$number moved to $sha, which could not be confirmed as approved; the next run looks again"
+              continue
+            fi
+            dispatch "$number" "$branch" "$sha" true
+            if [ "$pending" = "true" ]; then
+              in_flight="$number"
+            fi
+          done <<< "$behind"
+          exit "$failed"

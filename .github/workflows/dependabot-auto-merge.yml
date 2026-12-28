@@ -10,6 +10,21 @@ on:
           report, is left for a human to merge.
         type: string
         default: version-update:semver-patch,version-update:semver-minor
+      major-ecosystems:
+        description: >-
+          Comma-separated package ecosystems, as Dependabot names them in its
+          branch (github_actions, uv, npm_and_yarn), whose major updates are
+          armed too. Majors in any other ecosystem follow update-types.
+        type: string
+        default: ""
+      hold-dependencies:
+        description: >-
+          Comma-separated dependency names or globs (actions/github-script,
+          docker/*) that are never armed, whatever the update type. Use it
+          for a dependency the caller's required checks do not exercise. The
+          PR gets one comment naming the match.
+        type: string
+        default: ""
       merge-method:
         description: "squash, rebase or merge"
         type: string
@@ -47,11 +62,16 @@ jobs:
           github-token: ${{ secrets.token || github.token }}
 
       - name: Enable auto-merge
+        id: arm
         env:
           GH_TOKEN: ${{ secrets.token || github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
+          DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
           ALLOWED_TYPES: ${{ inputs.update-types }}
+          MAJOR_ECOSYSTEMS: ${{ inputs.major-ecosystems }}
+          HOLD_DEPENDENCIES: ${{ inputs.hold-dependencies }}
           MERGE_METHOD: ${{ inputs.merge-method }}
         shell: bash
         run: |
@@ -66,6 +86,29 @@ jobs:
               ;;
           esac
 
+          # A held dependency wins over every other rule, including an
+          # update type Dependabot did not report.
+          marker='<!-- dependabot-auto-merge: held -->'
+          for name in ${DEPENDENCY_NAMES//,/ }; do
+            for held in ${HOLD_DEPENDENCIES//,/ }; do
+              # shellcheck disable=SC2254
+              case "$name" in
+                $held)
+                  echo "::notice::$name matches hold-dependencies ($held), so auto-merge is left off"
+                  comments="$(gh pr view "$PR_URL" --json comments --jq '.comments[].body')"
+                  case "$comments" in
+                    *"$marker"*) ;;
+                    *)
+                      gh pr comment "$PR_URL" --body "$marker
+          Auto-merge is off for this PR: the required checks do not exercise \`$name\`, so a person has to review and merge it."
+                      ;;
+                  esac
+                  exit 0
+                  ;;
+              esac
+            done
+          done
+
           if [ -z "$UPDATE_TYPE" ]; then
             echo "::notice::Dependabot reported no update type, so auto-merge is left off"
             exit 0
@@ -74,8 +117,35 @@ jobs:
           for allowed in ${ALLOWED_TYPES//,/ }; do
             if [ "$allowed" = "$UPDATE_TYPE" ]; then
               gh pr merge --auto "--$MERGE_METHOD" "$PR_URL"
+              echo "armed=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           done
 
-          echo "::notice::$UPDATE_TYPE is not in update-types, so auto-merge is left off"
+          if [ "$UPDATE_TYPE" = "version-update:semver-major" ] && [ -n "$ECOSYSTEM" ]; then
+            for ecosystem in ${MAJOR_ECOSYSTEMS//,/ }; do
+              if [ "$ecosystem" = "$ECOSYSTEM" ]; then
+                gh pr merge --auto "--$MERGE_METHOD" "$PR_URL"
+                echo "armed=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+          fi
+
+          echo "::notice::$UPDATE_TYPE ($ECOSYSTEM) is not armed by update-types or major-ecosystems, so auto-merge is left off"
+
+      # An earlier push may have armed the merge. Whatever path did not arm
+      # this one, a failed one included, turns it off.
+      - name: Leave auto-merge off
+        if: ${{ !cancelled() && steps.arm.outputs.armed != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          armed="$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')"
+          if [ "$armed" = "true" ]; then
+            gh pr merge --disable-auto "$PR_URL"
+            echo "::notice::Turned off the auto-merge that was already enabled"
+          fi
