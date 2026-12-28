@@ -373,6 +373,34 @@ class FullCiTest(unittest.TestCase):
         )
         self.assertIn("#8 is behind main and waits for #7", output)
 
+    def test_refused_dispatch_does_not_hold_back_updates(self) -> None:
+        extra = {
+            "workflow run ci.yml --ref dependabot/y": "FAIL",
+            "pr view 8 --json comments": {"comments": []},
+        }
+        answers = self.two_prs(1, 0, extra)
+        marker = "<!-- dependabot-full-ci: cannot dispatch bbb -->\n"
+        for code, comments in ((1, []), (0, [{"body": marker}])):
+            answers["pr view 8 --json comments"] = {"comments": comments}
+            _, calls = self.run_pass(answers, update_behind="true", code=code)
+            self.assertEqual(len(self.updates(calls)), 1, code)
+            # Still tried on every pass, so a passing error does not drop it.
+            self.assertIn(
+                "workflow run ci.yml --ref dependabot/y -f expected_sha=bbb", calls
+            )
+
+    def test_refused_dispatch_after_an_update_frees_the_queue(self) -> None:
+        extra = {
+            "workflow run ci.yml --ref dependabot/x": "FAIL",
+            "pr view 7 --json comments": {"comments": []},
+            "api -X PUT repos/o/r/pulls/8/update-branch": {},
+            "pr view 8 --json headRefOid": {"headRefOid": "ddd"},
+            **self.base_merge("ddd", "bbb"),
+        }
+        answers = self.two_prs(1, 1, extra)
+        _, calls = self.run_pass(answers, update_behind="true", code=1)
+        self.assertEqual(len(self.updates(calls)), 2)
+
     def test_up_to_date_armed_pr_holds_back_updates(self) -> None:
         for existing, state in (
             ([], "BLOCKED"),
@@ -509,11 +537,20 @@ class FullCiTest(unittest.TestCase):
         self.assertEqual(self.dispatches(calls), [])
 
     def test_unapproved_head_after_an_update_is_not_dispatched(self) -> None:
-        extra = {"api repos/o/r/commits/ccc": {"parents": [{"sha": "aaa"}]}}
+        extra = {
+            "api repos/o/r/commits/ccc": {"parents": [{"sha": "aaa"}]},
+            "api -X PUT repos/o/r/pulls/8/update-branch": {},
+            "pr view 8 --json headRefOid": {"headRefOid": "ddd"},
+            **self.base_merge("ddd", "bbb"),
+        }
         answers = self.two_prs(1, 1, extra)
         output, calls = self.run_pass(answers, update_behind="true")
-        self.assertEqual(len(self.updates(calls)), 1)
-        self.assertEqual(self.dispatches(calls), [])
+        # Not in flight, so the next one is updated in the same run.
+        self.assertEqual(len(self.updates(calls)), 2)
+        self.assertEqual(
+            self.dispatches(calls),
+            ["workflow run ci.yml --ref dependabot/y -f expected_sha=ddd"],
+        )
         self.assertIn("#7 moved to ccc", output)
 
     def test_refused_dispatch_comments_and_fails_once_per_commit(self) -> None:

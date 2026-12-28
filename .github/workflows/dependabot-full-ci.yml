@@ -137,37 +137,55 @@ jobs:
             failed=1
           }
 
-          # An armed PR that is up to date, has not failed its full run and is
-          # not blocked by something else is about to merge. Updating another
-          # one now would only be undone by that merge.
-          in_flight=""
-          if [ "$UPDATE_BEHIND" = "true" ]; then
-            while IFS=$'\t' read -r number branch sha base armed; do
-              [ "$armed" = "true" ] || continue
-              [ "$(behind_by "$base" "$sha")" = "0" ] || continue
-              approved_at "$number" "$sha" "$base" || continue
-              only_dependabot "$base" "$sha" || continue
-              run="$(dispatched_run "$sha")"
+          # Dispatches the workflow on a commit that has no run yet, and sets
+          # pending to whether the PR can still merge on its own: a run is starting
+          # or under way, or it passed and nothing else holds the PR. The fourth
+          # argument is false when the answer is not needed. It sets a variable
+          # because a function tested by if runs with set -e off.
+          dispatch() {
+            local number="$1" branch="$2" sha="$3" wanted="$4" run state
+            pending=false
+            run="$(dispatched_run "$sha")"
+            if [ -n "$run" ]; then
+              echo "#$number at $sha already has a dispatched run: $run"
               case "$run" in
                 "completed success")
-                  # Passed and still open: something else holds it, such as
+                  [ "$wanted" = "true" ] || return 0
+                  # Passed and still open: something else may hold it, such as
                   # an unresolved review thread.
                   state="$(gh pr view "$number" --json mergeStateStatus --jq '.mergeStateStatus')"
                   case "$state" in
                     BLOCKED | DIRTY)
                       echo "::warning::#$number passed its full run but cannot merge ($state); a person has to look"
-                      continue
                       ;;
+                    *) pending=true ;;
                   esac
                   ;;
-                "completed "*) continue ;;
+                "completed "*) ;;
+                *) pending=true ;;
               esac
-              in_flight="$number"
-              break
-            done <<< "$prs"
-          fi
+              return 0
+            fi
+            echo "#$number at $sha: dispatching $WORKFLOW on $branch"
+            # A dispatch names a branch, so the run is told which commit was
+            # approved and does nothing on any other.
+            if gh workflow run "$WORKFLOW" --ref "$branch" -f expected_sha="$sha"; then
+              pending=true
+            else
+              echo "::warning::could not dispatch $WORKFLOW for #$number; a branch without the expected_sha input has to be updated first"
+              ask_once "$number" "cannot dispatch $sha" \
+                "\`$WORKFLOW\` could not be dispatched on this branch at $sha. A branch without the \`expected_sha\` input has to be updated first."
+            fi
+          }
 
+          # Every PR that needs no update is dispatched first, so that a refused
+          # dispatch is known before choosing what to update. in_flight is an
+          # armed, up to date PR that is about to merge: updating another one now
+          # would only be undone by that merge. A PR that is skipped or refused
+          # is not in flight, and is tried again on the next run.
           failed=0
+          in_flight=""
+          behind=""
           while IFS=$'\t' read -r number branch sha base armed; do
             if ! approved_at "$number" "$sha" "$base"; then
               echo "::notice::#$number was approved at an earlier commit than $sha; it needs a new approval"
@@ -177,55 +195,58 @@ jobs:
               echo "::warning::#$number has a commit that is neither Dependabot's nor a merge of $base, so it is not dispatched"
               continue
             fi
-            if [ "$UPDATE_BEHIND" = "true" ] && [ "$armed" = "true" ] \
-              && [ "$(behind_by "$base" "$sha")" != "0" ]; then
-              if [ -n "$in_flight" ]; then
-                echo "#$number is behind $base and waits for #$in_flight to merge"
+            queued=false
+            if [ "$UPDATE_BEHIND" = "true" ] && [ "$armed" = "true" ]; then
+              if [ "$(behind_by "$base" "$sha")" != "0" ]; then
+                behind+="$number"$'\t'"$branch"$'\t'"$sha"$'\t'"$base"$'\n'
                 continue
               fi
-              echo "#$number is behind $base: updating its branch"
-              if ! gh api -X PUT "repos/$GH_REPO/pulls/$number/update-branch" \
-                -f expected_head_sha="$sha" --silent; then
-                # For one, the token cannot push a merge that carries
-                # workflow file changes from the base. Not in flight: this
-                # PR must not hold back every other update.
-                echo "::warning::#$number is behind $base and its branch could not be updated; a person has to update it"
-                ask_once "$number" "cannot update $sha" \
-                  "This branch is behind \`$base\` and could not be updated automatically. Someone with write access needs to update it. Other Dependabot updates do not wait for this one."
-                continue
-              fi
+              [ -n "$in_flight" ] || queued=true
+            fi
+            dispatch "$number" "$branch" "$sha" "$queued"
+            if [ "$queued" = "true" ] && [ "$pending" = "true" ]; then
               in_flight="$number"
-              new_sha="$sha"
-              for _ in 1 2 3 4 5 6; do
-                sleep 5
-                new_sha="$(gh pr view "$number" --json headRefOid --jq '.headRefOid')"
-                [ "$new_sha" != "$sha" ] && break
-              done
-              if [ "$new_sha" = "$sha" ]; then
-                echo "::warning::#$number has not moved off $sha yet; the next run dispatches it"
-                continue
-              fi
-              sha="$new_sha"
-              # The new head need not be the update's merge: a push during
-              # the wait lands here too. Check it like any other head.
-              if ! approved_at "$number" "$sha" "$base" || ! only_dependabot "$base" "$sha"; then
-                echo "::warning::#$number moved to $sha, which could not be confirmed as approved; the next run looks again"
-                continue
-              fi
-            fi
-
-            run="$(dispatched_run "$sha")"
-            if [ -n "$run" ]; then
-              echo "#$number at $sha already has a dispatched run: $run"
-              continue
-            fi
-            echo "#$number at $sha: dispatching $WORKFLOW on $branch"
-            # A dispatch names a branch, so the run is told which commit was
-            # approved and does nothing on any other.
-            if ! gh workflow run "$WORKFLOW" --ref "$branch" -f expected_sha="$sha"; then
-              echo "::warning::could not dispatch $WORKFLOW for #$number; a branch without the expected_sha input has to be updated first"
-              ask_once "$number" "cannot dispatch $sha" \
-                "\`$WORKFLOW\` could not be dispatched on this branch at $sha. A branch without the \`expected_sha\` input has to be updated first."
             fi
           done <<< "$prs"
+
+          while IFS=$'\t' read -r number branch sha base; do
+            [ -n "$number" ] || continue
+            if [ -n "$in_flight" ]; then
+              echo "#$number is behind $base and waits for #$in_flight to merge"
+              continue
+            fi
+            echo "#$number is behind $base: updating its branch"
+            if ! gh api -X PUT "repos/$GH_REPO/pulls/$number/update-branch" \
+              -f expected_head_sha="$sha" --silent; then
+              # For one, the token cannot push a merge that carries
+              # workflow file changes from the base. Not in flight: this
+              # PR must not hold back every other update.
+              echo "::warning::#$number is behind $base and its branch could not be updated; a person has to update it"
+              ask_once "$number" "cannot update $sha" \
+                "This branch is behind \`$base\` and could not be updated automatically. Someone with write access needs to update it. Other Dependabot updates do not wait for this one."
+              continue
+            fi
+            new_sha="$sha"
+            for _ in 1 2 3 4 5 6; do
+              sleep 5
+              new_sha="$(gh pr view "$number" --json headRefOid --jq '.headRefOid')"
+              [ "$new_sha" != "$sha" ] && break
+            done
+            if [ "$new_sha" = "$sha" ]; then
+              echo "::warning::#$number has not moved off $sha yet; the next run dispatches it"
+              in_flight="$number"
+              continue
+            fi
+            sha="$new_sha"
+            # The new head need not be the update's merge: a push during
+            # the wait lands here too. Check it like any other head.
+            if ! approved_at "$number" "$sha" "$base" || ! only_dependabot "$base" "$sha"; then
+              echo "::warning::#$number moved to $sha, which could not be confirmed as approved; the next run looks again"
+              continue
+            fi
+            dispatch "$number" "$branch" "$sha" true
+            if [ "$pending" = "true" ]; then
+              in_flight="$number"
+            fi
+          done <<< "$behind"
           exit "$failed"

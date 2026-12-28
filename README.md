@@ -188,7 +188,9 @@ Inputs:
   up to date. Each run then updates at most one approved PR that has
   auto-merge enabled and is behind its base, and only when no other such PR is
   up to date and still able to merge. A PR that passed but is blocked, by an
-  unresolved review thread for one, does not count. Approved updates then merge
+  unresolved review thread for one, does not count. Nor does a PR that is
+  skipped or whose dispatch GitHub refuses; when that happens right after an
+  update, the same run updates the next one. Approved updates then merge
   one at a time, one per scheduled run. When the branch cannot be updated (the
   token may not push a merge that carries workflow file changes, for one), the
   run comments on the PR asking a person to update it, fails once, and moves
