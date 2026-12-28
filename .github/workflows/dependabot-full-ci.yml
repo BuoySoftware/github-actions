@@ -6,8 +6,9 @@ on:
       workflow:
         description: >-
           File name of the caller's workflow to dispatch on the Dependabot
-          branch. It needs a workflow_dispatch trigger and has to report the
-          caller's required check.
+          branch. It needs a workflow_dispatch trigger and has to post the
+          caller's required check as a commit status: the check runs of a
+          dispatched run do not satisfy a required check.
         type: string
         required: true
       update-behind:

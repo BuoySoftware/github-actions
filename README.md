@@ -131,11 +131,16 @@ jobs:
 ```
 
 The dispatched workflow needs a `workflow_dispatch` trigger. For the run to
-gate the merge, the caller also has to make sure its required check is not
-reported by the Dependabot-triggered `pull_request` run, for example by giving
-the job that reports it another `name` when
-`github.actor == 'dependabot[bot]'`. The check then stays "expected" on the PR
-until the dispatched run reports it on the same commit.
+gate the merge, the caller has to do two more things:
+
+- Keep the Dependabot-triggered `pull_request` run from reporting the required
+  check, for example by giving the job that reports it another `name` when
+  `github.actor == 'dependabot[bot]'`. The check then stays "expected" on the
+  PR.
+- Have the dispatched run post the required check's name as a commit status on
+  the commit it tested (`statuses: write`). The check runs of a
+  `workflow_dispatch` run do not satisfy a required check, even on the PR's
+  head commit; a commit status does.
 
 A run does nothing for a commit that already has a dispatched run, whatever
 its result, so a failed run is re-run by a person.
