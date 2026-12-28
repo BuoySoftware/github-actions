@@ -112,12 +112,12 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: dependabot-full-ci
-  cancel-in-progress: false
-
 jobs:
   full-ci:
+    # On the job: a skipped run must not replace a pending one.
+    concurrency:
+      group: dependabot-full-ci
+      cancel-in-progress: false
     if: >-
       github.event_name != 'pull_request_review' ||
       (github.event.review.state == 'approved' &&
@@ -132,8 +132,7 @@ jobs:
 ```
 
 A dispatch names a branch, not a commit, so the run is told which commit was
-approved. The dispatched workflow needs all of this, or GitHub refuses the
-dispatch:
+approved. The dispatched workflow needs all of this:
 
 ```yaml
 run-name: >-
@@ -150,6 +149,10 @@ jobs:
     # Run nothing when the branch moved after the dispatch was requested.
     if: ${{ !inputs.expected_sha || inputs.expected_sha == github.sha }}
 ```
+
+GitHub refuses the dispatch without the `workflow_dispatch` trigger and the
+`expected_sha` input. Nothing checks the rest, and without the job condition a
+branch that moved runs unapproved code with the secrets.
 
 Put that condition on every job that runs code from the branch or reads a
 secret. The job that reports the required check has to fail on a mismatch and
@@ -170,8 +173,14 @@ For the run to gate the merge, the caller has to do two more things:
   `workflow_dispatch` run do not satisfy a required check, even on the PR's
   head commit; a commit status does.
 
-An approval counts only for the commit it was given on, or for a merge of the
-base branch into that commit, which is what an update of the branch makes.
+The base branch has to require an approving review, or GitHub reports no review
+decision and nothing is dispatched.
+
+An approval counts only when it comes from someone with write access, and only
+for the commit it was given on, or for a merge of the base branch into that
+commit, which is what an update of the branch makes. Only the parents of such a
+merge are checked, so changes a writer puts in one by hand are not reviewed
+again.
 GitHub moves a review to the new commit when a push leaves the PR's diff
 unchanged, so such a push keeps the approval. After a push that changes the
 diff, the PR is skipped with a notice until a person approves again, so unread
@@ -185,9 +194,10 @@ Inputs:
 
 - `workflow`: file name of the workflow to dispatch. Required.
 - `update-behind`: set `true` when branch protection requires branches to be
-  up to date. Each run then updates at most one approved PR that has
-  auto-merge enabled and is behind its base, and only when no other such PR is
-  up to date and still able to merge. A PR that passed but is blocked, by an
+  up to date. Each run then updates one approved PR that has auto-merge
+  enabled and is behind its base, and only when no other such PR is up to date
+  and still able to merge. Such a PR is not dispatched until its branch has
+  been updated. A PR that passed but is blocked, by an
   unresolved review thread for one, does not count. Nor does a PR that is
   skipped or whose dispatch GitHub refuses; when that happens right after an
   update, the same run updates the next one. Approved updates then merge

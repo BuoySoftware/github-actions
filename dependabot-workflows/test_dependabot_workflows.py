@@ -9,7 +9,6 @@ import json
 import os
 import stat
 import subprocess
-import sys
 import tempfile
 import typing
 import unittest
@@ -63,8 +62,11 @@ def pr_list(*prs: tuple[int, str, str], armed: bool = True) -> list[dict]:
     ]
 
 
-def review(sha: str, state: str = "APPROVED") -> list[dict]:
-    return [{"state": state, "commit_id": sha}]
+def review(sha: str, state: str = "APPROVED") -> dict:
+    """The writers-only latest reviews of a PR, as GraphQL returns them."""
+    nodes = [{"state": state, "commit": {"oid": sha}}]
+    reviews = {"latestOpinionatedReviews": {"nodes": nodes}}
+    return {"data": {"repository": {"pullRequest": reviews}}}
 
 
 def commit(
@@ -279,8 +281,8 @@ class FullCiTest(unittest.TestCase):
         extra = extra or {}
         defaults = {
             "pr list": pr_list((7, "dependabot/x", "aaa")),
-            "api repos/o/r/pulls/7/reviews": review("aaa"),
-            "api repos/o/r/pulls/8/reviews": review("bbb"),
+            "api graphql -F number=7": review("aaa"),
+            "api graphql -F number=8": review("bbb"),
             "api repos/o/r/compare/main...": comparison(),
             "run list": [],
         }
@@ -447,7 +449,7 @@ class FullCiTest(unittest.TestCase):
         for reviews in (review("old"), review("aaa", "DISMISSED")):
             answers = self.answers(
                 {
-                    "api repos/o/r/pulls/7/reviews": reviews,
+                    "api graphql -F number=7": reviews,
                     "api repos/o/r/commits/aaa": {"parents": [{"sha": "p1"}]},
                 }
             )
@@ -536,6 +538,35 @@ class FullCiTest(unittest.TestCase):
         _, calls = self.run_pass(answers)
         self.assertEqual(self.dispatches(calls), [])
 
+    def test_only_writers_reviews_are_asked_for(self) -> None:
+        _, calls = self.run_pass(self.answers())
+        query = next(c for c in calls if c.startswith("api graphql -F number=7"))
+        self.assertIn("latestOpinionatedReviews(first: 100, writersOnly: true)", query)
+
+    def test_failed_behind_check_is_neither_updated_nor_dispatched(self) -> None:
+        # The first compare (only_dependabot) passes, the behind check fails.
+        answers = self.answers(
+            {"api repos/o/r/compare/main...aaa --jq .behind_by": "FAIL"}
+        )
+        output, calls = self.run_pass(answers, update_behind="true")
+        self.assertEqual(self.updates(calls), [])
+        self.assertIn("could not compare #7", output)
+
+    def test_head_that_has_not_moved_after_an_update_holds_the_queue(self) -> None:
+        behind = comparison(behind=1)
+        answers = self.answers(
+            {
+                "pr list": pr_list(*TWO_ARMED),
+                "api repos/o/r/compare/main...aaa": behind,
+                "api repos/o/r/compare/main...bbb": behind,
+                "pr view 7 --json headRefOid": {"headRefOid": "aaa"},
+            }
+        )
+        output, calls = self.run_pass(answers, update_behind="true")
+        self.assertEqual(len(self.updates(calls)), 1)
+        self.assertIn("has not moved off", output)
+        self.assertEqual(self.dispatches(calls), [])
+
     def test_unapproved_head_after_an_update_is_not_dispatched(self) -> None:
         extra = {
             "api repos/o/r/commits/ccc": {"parents": [{"sha": "aaa"}]},
@@ -570,4 +601,4 @@ class FullCiTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    sys.exit(unittest.main())
+    unittest.main()

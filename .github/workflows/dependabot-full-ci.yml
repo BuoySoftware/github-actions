@@ -16,9 +16,10 @@ on:
       update-behind:
         description: >-
           Set true when branch protection requires branches to be up to date.
-          Each run then updates at most one approved, auto-merge-armed PR that
-          is behind its base, and only when no other one is up to date and
-          still able to merge, so approved updates merge one at a time.
+          Each run then updates one approved, auto-merge-armed PR that is
+          behind its base, and only when no other one is up to date and still
+          able to merge, so approved updates merge one at a time. It moves to
+          the next only when that one cannot be updated or dispatched.
         type: boolean
         default: false
 
@@ -97,9 +98,12 @@ jobs:
             done <<< "$others"
           }
 
-          # True when a person approved exactly this commit, or this commit
-          # is a merge of the base into a commit they approved (what
-          # update-branch makes), which adds nothing they have not seen.
+          # True when someone with write access approved exactly this commit,
+          # or this commit is a merge of the base into a commit they approved
+          # (what update-branch makes). Only the parents of such a merge are
+          # checked, so what a writer puts in one by hand is trusted.
+          # Anyone can submit a review on a public repository, so only
+          # writers' latest opinions are asked for.
           # A review's commit_id is not fixed: GitHub moves it to a new head
           # when the push leaves the PR's diff unchanged, and leaves it on the
           # approved commit when the diff changes. That is observed behaviour,
@@ -107,8 +111,19 @@ jobs:
           # pushed after it: that code would get the secrets unread.
           approved_at() {
             local approved parents first second
-            approved="$(gh api "repos/$GH_REPO/pulls/$1/reviews" --paginate \
-              --jq '.[] | select(.state == "APPROVED") | .commit_id')" || return 1
+            # shellcheck disable=SC2016  # GraphQL variables, not shell
+            approved="$(gh api graphql -F number="$1" \
+              -f owner="${GH_REPO%/*}" -f repo="${GH_REPO#*/}" -f query='
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      latestOpinionatedReviews(first: 100, writersOnly: true) {
+                        nodes { state commit { oid } }
+                      }
+                    }
+                  }
+                }' --jq '.data.repository.pullRequest.latestOpinionatedReviews.nodes[]
+                  | select(.state == "APPROVED") | .commit.oid')" || return 1
             case $'\n'"$approved"$'\n' in
               *$'\n'"$2"$'\n'*) return 0 ;;
             esac
@@ -197,7 +212,12 @@ jobs:
             fi
             queued=false
             if [ "$UPDATE_BEHIND" = "true" ] && [ "$armed" = "true" ]; then
-              if [ "$(behind_by "$base" "$sha")" != "0" ]; then
+              # Assigned first: inside [ ] a failed call would read as behind.
+              if ! count="$(behind_by "$base" "$sha")"; then
+                echo "::warning::could not compare #$number with $base; the next run looks again"
+                continue
+              fi
+              if [ "$count" != "0" ]; then
                 behind+="$number"$'\t'"$branch"$'\t'"$sha"$'\t'"$base"$'\n'
                 continue
               fi
