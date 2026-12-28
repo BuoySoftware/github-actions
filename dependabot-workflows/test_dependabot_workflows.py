@@ -342,6 +342,15 @@ class FullCiTest(unittest.TestCase):
         self.assertEqual(self.updates(calls), [])
         self.assertEqual(self.dispatches(calls), [self.dispatch_x])
 
+    def base_merge(self, head: str, approved: str) -> dict:
+        """The answers for head being a merge of the base into approved."""
+        return {
+            f"api repos/o/r/commits/{head}": {
+                "parents": [{"sha": approved}, {"sha": "base1"}]
+            },
+            "api repos/o/r/compare/main...base1": comparison(ahead=0),
+        }
+
     def two_prs(self, first: int, second: int, extra: dict | None = None) -> dict:
         return self.answers(
             {
@@ -350,6 +359,7 @@ class FullCiTest(unittest.TestCase):
                 "api repos/o/r/compare/main...bbb": comparison(behind=second),
                 "api -X PUT repos/o/r/pulls/7/update-branch": {},
                 "pr view 7 --json headRefOid": {"headRefOid": "ccc"},
+                **self.base_merge("ccc", "aaa"),
                 **(extra or {}),
             }
         )
@@ -476,6 +486,7 @@ class FullCiTest(unittest.TestCase):
             "api -X PUT repos/o/r/pulls/8/update-branch": {},
             "pr view 7 --json comments": {"comments": []},
             "pr view 8 --json headRefOid": {"headRefOid": "ddd"},
+            **self.base_merge("ddd", "bbb"),
         }
         answers = self.two_prs(1, 1, extra)
         output, calls = self.run_pass(answers, update_behind="true", code=1)
@@ -492,9 +503,33 @@ class FullCiTest(unittest.TestCase):
         _, calls = self.run_pass(answers, update_behind="true")
         self.assertFalse([c for c in calls if c.startswith("pr comment")])
 
-    def test_refused_dispatch_fails_the_run(self) -> None:
-        output, _ = self.run_pass(self.answers({"workflow run": "FAIL"}), code=1)
+    def test_failed_compare_is_not_dispatched(self) -> None:
+        answers = self.answers({"api repos/o/r/compare/main...aaa": "FAIL"})
+        _, calls = self.run_pass(answers)
+        self.assertEqual(self.dispatches(calls), [])
+
+    def test_unapproved_head_after_an_update_is_not_dispatched(self) -> None:
+        extra = {"api repos/o/r/commits/ccc": {"parents": [{"sha": "aaa"}]}}
+        answers = self.two_prs(1, 1, extra)
+        output, calls = self.run_pass(answers, update_behind="true")
+        self.assertEqual(len(self.updates(calls)), 1)
+        self.assertEqual(self.dispatches(calls), [])
+        self.assertIn("#7 moved to ccc", output)
+
+    def test_refused_dispatch_comments_and_fails_once_per_commit(self) -> None:
+        answers = self.answers(
+            {"workflow run": "FAIL", "pr view 7 --json comments": {"comments": []}}
+        )
+        output, calls = self.run_pass(answers, code=1)
         self.assertIn("expected_sha input", output)
+        comments = [c for c in calls if c.startswith("pr comment 7")]
+        self.assertEqual(len(comments), 1)
+
+        marker = "<!-- dependabot-full-ci: cannot dispatch aaa -->\n"
+        answers["pr view 7 --json comments"] = {"comments": [{"body": marker}]}
+        _, calls = self.run_pass(answers)
+        self.assertEqual(self.dispatches(calls), [self.dispatch_x])
+        self.assertFalse([c for c in calls if c.startswith("pr comment")])
 
 
 if __name__ == "__main__":

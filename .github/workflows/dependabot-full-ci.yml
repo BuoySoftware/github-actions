@@ -90,7 +90,7 @@ jobs:
                     and (.committer.login == "web-flow" or .committer.login == "dependabot[bot]")
                     and .commit.verification.verified) | not)
                 | "\(.sha) \(.parents | length) \(.parents[1].sha // "-")"
-              end')"
+              end')" || return 1
             [ -n "$others" ] || return 0
             while read -r sha parents second; do
               [ "$parents" = "2" ] && in_base "$1" "$second" || return 1
@@ -108,11 +108,11 @@ jobs:
           approved_at() {
             local approved parents first second
             approved="$(gh api "repos/$GH_REPO/pulls/$1/reviews" --paginate \
-              --jq '.[] | select(.state == "APPROVED") | .commit_id')"
+              --jq '.[] | select(.state == "APPROVED") | .commit_id')" || return 1
             case $'\n'"$approved"$'\n' in
               *$'\n'"$2"$'\n'*) return 0 ;;
             esac
-            parents="$(gh api "repos/$GH_REPO/commits/$2" --jq '.parents[].sha')"
+            parents="$(gh api "repos/$GH_REPO/commits/$2" --jq '.parents[].sha')" || return 1
             [ "$(grep -c . <<< "$parents")" = "2" ] || return 1
             first="${parents%%$'\n'*}"
             second="${parents##*$'\n'}"
@@ -121,6 +121,20 @@ jobs:
               *) return 1 ;;
             esac
             in_base "$3" "$second"
+          }
+
+          # Comments on a PR once per marker and fails only that run, so that
+          # someone hears about it without an alert from every later pass.
+          ask_once() {
+            local marker comments
+            marker="<!-- dependabot-full-ci: $2 -->"
+            comments="$(gh pr view "$1" --json comments --jq '.comments[].body')"
+            case "$comments" in
+              *"$marker"*) return 0 ;;
+            esac
+            gh pr comment "$1" --body "$marker"$'\n'"$3" ||
+              echo "::error::could not comment on #$1"
+            failed=1
           }
 
           # An armed PR that is up to date, has not failed its full run and is
@@ -176,17 +190,8 @@ jobs:
                 # workflow file changes from the base. Not in flight: this
                 # PR must not hold back every other update.
                 echo "::warning::#$number is behind $base and its branch could not be updated; a person has to update it"
-                marker="<!-- dependabot-full-ci: cannot update $sha -->"
-                comments="$(gh pr view "$number" --json comments --jq '.comments[].body')"
-                case "$comments" in
-                  *"$marker"*) ;;
-                  *)
-                    gh pr comment "$number" --body "$marker"$'\n'"This branch is behind \`$base\` and could not be updated automatically. Someone with write access needs to update it. Other Dependabot updates do not wait for this one." ||
-                      echo "::error::could not comment on #$number"
-                    # Fail this one run, so that someone hears about it.
-                    failed=1
-                    ;;
-                esac
+                ask_once "$number" "cannot update $sha" \
+                  "This branch is behind \`$base\` and could not be updated automatically. Someone with write access needs to update it. Other Dependabot updates do not wait for this one."
                 continue
               fi
               in_flight="$number"
@@ -201,6 +206,12 @@ jobs:
                 continue
               fi
               sha="$new_sha"
+              # The new head need not be the update's merge: a push during
+              # the wait lands here too. Check it like any other head.
+              if ! approved_at "$number" "$sha" "$base" || ! only_dependabot "$base" "$sha"; then
+                echo "::warning::#$number moved to $sha, which could not be confirmed as approved; the next run looks again"
+                continue
+              fi
             fi
 
             run="$(dispatched_run "$sha")"
@@ -212,8 +223,9 @@ jobs:
             # A dispatch names a branch, so the run is told which commit was
             # approved and does nothing on any other.
             if ! gh workflow run "$WORKFLOW" --ref "$branch" -f expected_sha="$sha"; then
-              echo "::error::could not dispatch $WORKFLOW for #$number; a branch without the expected_sha input has to be updated first"
-              failed=1
+              echo "::warning::could not dispatch $WORKFLOW for #$number; a branch without the expected_sha input has to be updated first"
+              ask_once "$number" "cannot dispatch $sha" \
+                "\`$WORKFLOW\` could not be dispatched on this branch at $sha. A branch without the \`expected_sha\` input has to be updated first."
             fi
           done <<< "$prs"
           exit "$failed"

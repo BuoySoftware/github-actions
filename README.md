@@ -155,7 +155,9 @@ Put that condition on every job that runs code from the branch or reads a
 secret. The job that reports the required check has to fail on a mismatch and
 post no status. The `expected-sha:` marker in the run's name lets a later pass
 tell such a run from a test of the commit the branch moved to. A branch cut
-before the workflow had the input cannot be dispatched until it is updated.
+before the workflow had the input cannot be dispatched until it is updated. For a dispatch
+GitHub refuses, the run comments on the PR and fails once per commit; later
+passes keep trying without failing.
 
 For the run to gate the merge, the caller has to do two more things:
 
