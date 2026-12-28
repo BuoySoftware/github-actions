@@ -525,6 +525,27 @@ class FullCiTest(unittest.TestCase):
         self.assertIn("could not check #7", output)
         self.assertNotIn("needs a new approval", output)
 
+    def test_failed_lookup_behind_an_approval_check_fails_the_run(self) -> None:
+        parents_lookup = self.answers(
+            {
+                "api graphql -F number=7": review("old"),
+                "api repos/o/r/commits/aaa": "FAIL",
+            }
+        )
+        second_parent = self.merged_head(("aaa", "base1"), 0)
+        second_parent["api repos/o/r/compare/main...base1"] = "FAIL"
+        merge_on_branch = commit("h", {"login": "someone"}, parents=("aaa", "evil"))
+        branch_merge = self.answers(
+            {
+                "api repos/o/r/compare/main...aaa": comparison(merge_on_branch),
+                "api repos/o/r/compare/main...evil": "FAIL",
+            }
+        )
+        for answers in (parents_lookup, second_parent, branch_merge):
+            output, calls = self.run_pass(answers, code=1)
+            self.assertEqual(self.dispatches(calls), [])
+            self.assertIn("could not check #7", output)
+
     def test_approved_head_with_another_authors_commit_is_not_dispatched(self) -> None:
         other = {"login": "someone"}
         for extra in (
